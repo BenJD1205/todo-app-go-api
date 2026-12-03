@@ -7,12 +7,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
 	"github.com/joho/godotenv"
+	"go-rest-api-course-1/common"
 	gormmysql "gorm.io/driver/mysql"
 	"gorm.io/gorm"
 )
@@ -30,6 +32,18 @@ type TodoItemInput struct {
 	Title       string `json:"title" binding:"required"`
 	Description string `json:"description" binding:"required"`
 	Status      string `json:"status" binding:"required,oneof=pending in_progress completed"`
+}
+
+type TodoItemUpdate struct {
+	Title       *string `json:"title"`
+	Description *string `json:"description"`
+	Status      *string `json:"status"`
+}
+
+type TodoQuery struct {
+	common.Pagination
+	Status string `form:"status"`
+	Search string `form:"search"`
 }
 
 func main() {
@@ -69,11 +83,11 @@ func main() {
 	{
 		items := v1.Group("/items")
 		{
-			items.GET("")
-			items.GET("/:id")
+			items.GET("", GetAllItems(db))
+			items.GET("/:id", GetItem(db))
 			items.POST("", CreateItem(db))
-			items.PUT("/:id")
-			items.DELETE("/:id")
+			items.PATCH("/:id", UpdateItem(db))
+			items.DELETE("/:id", DeleteItem(db))
 		}
 	}
 
@@ -141,7 +155,7 @@ func CreateItem(db *gorm.DB) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		var item TodoItemInput
 		if err := c.ShouldBindJSON(&item); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			common.RespondError(c, http.StatusBadRequest, err.Error())
 			return
 		}
 
@@ -152,10 +166,149 @@ func CreateItem(db *gorm.DB) func(c *gin.Context) {
 		}
 		if err := db.Create(&todo).Error; err != nil {
 			log.Printf("failed to create todo item: %v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create todo item"})
+			common.RespondError(c, http.StatusInternalServerError, "failed to create todo item")
 			return
 		}
 
-		c.JSON(http.StatusCreated, todo)
+		common.RespondData(c, http.StatusCreated, todo)
+	}
+}
+
+func GetItem(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id, err := strconv.Atoi(c.Param("id"))
+		if err != nil || id <= 0 {
+			common.RespondError(c, http.StatusBadRequest, common.InvalidTodoItemID)
+			return
+		}
+
+		var item TodoItem
+
+		err = db.WithContext(c.Request.Context()).
+			First(&item, id).Error
+
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				common.RespondError(c, http.StatusNotFound, common.TodoItemNotFound)
+				return
+			}
+
+			log.Printf("failed to get todo item: %v", err)
+
+			common.RespondError(c, http.StatusInternalServerError, "failed to get todo item")
+			return
+		}
+
+		common.RespondData(c, http.StatusOK, item)
+	}
+}
+
+func DeleteItem(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id, err := strconv.Atoi(c.Param("id"))
+		if err != nil || id <= 0 {
+			common.RespondError(c, http.StatusBadRequest, common.InvalidTodoItemID)
+			return
+		}
+
+		result := db.WithContext(c.Request.Context()).
+			Where("id = ?", id).
+			Delete(&TodoItem{})
+
+		if result.Error != nil {
+			log.Printf("failed to delete todo item id=%d: %v", id, result.Error)
+			common.RespondError(c, http.StatusInternalServerError, "failed to delete todo item")
+			return
+		}
+
+		if result.RowsAffected == 0 {
+			common.RespondError(c, http.StatusNotFound, common.TodoItemNotFound)
+			return
+		}
+
+		common.RespondSuccess(c, http.StatusOK, "todo item deleted successfully")
+	}
+}
+
+func UpdateItem(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		id, err := strconv.Atoi(c.Param("id"))
+		if err != nil || id <= 0 {
+			common.RespondError(c, http.StatusBadRequest, common.InvalidTodoItemID)
+			return
+		}
+
+		var item TodoItemUpdate
+		if err := c.ShouldBindJSON(&item); err != nil {
+			common.RespondError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		updates := map[string]any{
+			"title":       item.Title,
+			"description": item.Description,
+			"status":      item.Status,
+		}
+
+		result := db.WithContext(c.Request.Context()).
+			Model(&TodoItem{}).
+			Where("id = ?", id).
+			Updates(updates)
+
+		if result.Error != nil {
+			log.Printf("failed to update todo item id=%d: %v", id, result.Error)
+			common.RespondError(c, http.StatusInternalServerError, "failed to update todo item")
+			return
+		}
+
+		if result.RowsAffected == 0 {
+			common.RespondError(c, http.StatusNotFound, common.TodoItemNotFound)
+			return
+		}
+
+		common.RespondSuccess(c, http.StatusOK, "todo item updated successfully")
+	}
+}
+
+func GetAllItems(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var query TodoQuery
+		if err := c.ShouldBindQuery(&query); err != nil {
+			common.RespondError(c, http.StatusBadRequest, "invalid query parameters")
+			return
+		}
+
+		ctx := c.Request.Context()
+		baseQuery := db.WithContext(ctx).Model(&TodoItem{})
+
+		if query.Status != "" {
+			baseQuery = baseQuery.Where("status = ?", query.Status)
+		}
+
+		if query.Search != "" {
+			baseQuery = baseQuery.Where("title LIKE ?", "%"+query.Search+"%")
+		}
+
+		var total int64
+		if err := baseQuery.Count(&total).Error; err != nil {
+			log.Printf("failed to count todo items: %v", err)
+			common.RespondError(c, http.StatusInternalServerError, "failed to count todo items")
+			return
+		}
+
+		offset := query.Offset()
+		items := make([]TodoItem, 0)
+
+		if err := baseQuery.
+			Order("id DESC").
+			Offset(offset).
+			Limit(query.Limit).
+			Find(&items).Error; err != nil {
+			log.Printf("failed to get todo items: %v", err)
+			common.RespondError(c, http.StatusInternalServerError, "failed to get todo items")
+			return
+		}
+
+		common.RespondPage(c, items, query.Pagination, total)
 	}
 }
